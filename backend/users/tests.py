@@ -1,9 +1,14 @@
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError
+from django.db import IntegrityError
+from django.test import TestCase
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.authentication import TokenAuthentication
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APITestCase
+
+from .models import Follow, Profile
 
 User = get_user_model()
 
@@ -148,3 +153,67 @@ class AuthAPITests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn('password', response.data)
+
+
+class UserModelTests(TestCase):
+    def test_profile_auto_created_on_user_create(self):
+        user = User.objects.create_user(
+            username='bob',
+            email='bob@example.com',
+            password='StrongPassword123!',
+        )
+
+        self.assertTrue(Profile.objects.filter(user=user).exists())
+        self.assertEqual(user.profile.user, user)
+
+    def test_profile_auto_created_on_register_api(self):
+        response = self.client.post(
+            reverse('users:register'),
+            {
+                'username': 'charlie',
+                'email': 'charlie@example.com',
+                'password': 'StrongPassword123!',
+            },
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        user = User.objects.get(username='charlie')
+        self.assertTrue(Profile.objects.filter(user=user).exists())
+
+    def test_duplicate_follow_fails(self):
+        u1 = User.objects.create_user(username='u1', password='StrongPassword123!')
+        u2 = User.objects.create_user(username='u2', password='StrongPassword123!')
+        Follow.objects.create(follower=u1, following=u2)
+
+        with self.assertRaises(IntegrityError):
+            Follow.objects.create(follower=u1, following=u2)
+
+    def test_self_follow_fails(self):
+        u1 = User.objects.create_user(username='u1', password='StrongPassword123!')
+
+        with self.assertRaises(IntegrityError):
+            Follow.objects.create(follower=u1, following=u1)
+
+    def test_deleting_user_cascades_profile_and_follows(self):
+        u1 = User.objects.create_user(username='u1', password='StrongPassword123!')
+        u2 = User.objects.create_user(username='u2', password='StrongPassword123!')
+        Follow.objects.create(follower=u1, following=u2)
+        Follow.objects.create(follower=u2, following=u1)
+
+        u1.delete()
+
+        self.assertEqual(Profile.objects.filter(user__username='u1').count(), 0)
+        self.assertEqual(Follow.objects.count(), 0)
+
+    def test_profile_bio_max_length_validation(self):
+        user = User.objects.create_user(username='u1', password='StrongPassword123!')
+        profile = user.profile
+
+        profile.bio = 'a' * 150
+        profile.full_clean()
+
+        profile.bio = 'a' * 151
+        with self.assertRaises(ValidationError) as ctx:
+            profile.full_clean()
+        self.assertIn('bio', ctx.exception.message_dict)
